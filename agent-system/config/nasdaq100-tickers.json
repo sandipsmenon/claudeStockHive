@@ -1,0 +1,16 @@
+{
+  "tickers": [
+    "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "GOOG", "TSLA", "AVGO", "COST",
+    "NFLX", "AMD", "ADBE", "QCOM", "INTC", "INTU", "CMCSA", "CSCO", "PEP", "TXN",
+    "AMGN", "SBUX", "ISRG", "AMAT", "BKNG", "MU", "LRCX", "MELI", "MDLZ", "REGN",
+    "GILD", "KLAC", "CDNS", "SNPS", "PANW", "ADI", "MRVL", "CRWD", "ABNB", "FTNT",
+    "AEP", "ORLY", "BIIB", "MAR", "WDAY", "ODFL", "ROST", "PAYX", "PCAR", "KDP",
+    "DXCM", "IDXX", "FAST", "ADP", "CSGP", "EXC", "CHTR", "VRSK", "NXPI", "CPRT",
+    "XEL", "GEHC", "ANSS", "DLTR", "EBAY", "ZS", "TEAM", "TTWO", "ALGN", "ILMN",
+    "MRNA", "LULU", "MNST", "DDOG", "ENPH", "HON", "ON", "ROP", "CTAS", "FANG",
+    "CEG", "ARM", "AXON", "APP", "TTD", "SMCI", "MSTR", "COIN", "HOOD", "RBLX",
+    "SNOW", "OKTA", "ZM", "DOCU", "PTON", "LYFT", "SPLK", "GFS", "WBD", "SIRI"
+  ],
+  "last_updated": "2026-04-19",
+  "count": 100
+}
