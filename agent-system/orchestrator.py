@@ -1,154 +1,210 @@
 #!/usr/bin/env python3
 """
-StockHive Local Orchestrator — replaces the OpenClaw agent runtime.
+StockHive — single-stock analyser.
+
+Usage:
+    python orchestrator.py <TICKER>
+    python orchestrator.py AAPL
+    python orchestrator.py NVDA
 
 Pipeline:
-  1. Fetch Nasdaq-100 price history → identify top-10 four-week gainers
-  2. Run technical, fundamental, and sentiment analysis in parallel
-  3. Run the deterministic decision engine → market view + top-5 picks
-  4. Ask Claude to generate a concise market narrative
-  5. Publish report to console + log file (+ Telegram if configured)
+  1. Run technical, fundamental, and sentiment analysis in parallel
+  2. Score and produce a BUY / SELL / HOLD recommendation
+  3. Generate a data-driven market narrative (no external AI API)
+  4. Publish report to console + log file (+ Telegram if configured)
 """
 
 import concurrent.futures
-import json
 import os
 import sys
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-# ─── Bootstrap path so sub-modules resolve correctly ─────────────────────────
 ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT))
 
 load_dotenv(dotenv_path=ROOT / "config" / ".env")
 
-from tools.data_fetcher import get_top10_gainers
 from tools.technical_analyzer import analyze_ticker as tech_analyze
 from tools.fundamental_analyzer import analyze_ticker as fund_analyze
 from tools.sentiment_analyzer import analyze_ticker as sent_analyze
-from tools.publisher import publish_report
-from scripts.decision_engine import decide
+from tools.publisher import publish_single_report
 
-
-# ─── Config ───────────────────────────────────────────────────────────────────
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-6")
-MAX_WORKERS = int(os.environ.get("MAX_ANALYSIS_WORKERS", "10"))
+MAX_WORKERS = int(os.environ.get("MAX_ANALYSIS_WORKERS", "3"))
 
 
 def _banner(msg: str) -> None:
     print(f"\n[{datetime.now().strftime('%H:%M:%S')}]  {msg}")
 
 
-# ─── Claude narrative ─────────────────────────────────────────────────────────
+# ─── Scoring ──────────────────────────────────────────────────────────────────
 
-def _generate_narrative(decisions: dict, tech: list, fund: list, sent: list) -> str:
-    if not ANTHROPIC_API_KEY:
-        return (
-            "Claude narrative skipped — ANTHROPIC_API_KEY not set.\n"
-            "Add it to agent-system/config/.env to enable AI commentary."
-        )
-    try:
-        import anthropic
+def _score(tech: dict, fund: dict, sent: dict) -> dict:
+    """
+    Compute composite score (0–1) and BUY / SELL / HOLD recommendation.
+    Weights: Technical 40%, Fundamental 30%, Sentiment 30%.
+    """
+    rsi = tech.get("rsi", 50.0)
+    pe  = fund.get("pe_ratio")
 
-        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    # Technical score
+    signal = tech.get("signal", "HOLD")
+    if signal == "BUY" and rsi <= 70:
+        t_score = 1.0
+    elif signal == "SELL":
+        t_score = 0.0
+    else:
+        t_score = 0.5
 
-        prompt = f"""You are a professional equity analyst.  Based on the quantitative data below,
-write a concise market commentary (3-4 sentences max) covering:
-1. Overall market tone for Nasdaq-100 leaders today
-2. Key themes driving the top picks
-3. One notable risk to watch
+    # Fundamental score
+    health = fund.get("earnings_health", "Weak")
+    f_score = {"Strong": 1.0, "Mixed": 0.5, "Weak": 0.0}.get(health, 0.0)
+    if pe and pe > 80:
+        f_score = max(0.0, f_score - 0.3)
 
-Market view: {decisions['market_view']}
-Stats: {json.dumps(decisions['stats'])}
-Top 5 picks (composite scores): {json.dumps([{{
-    'ticker': p['ticker'],
-    'score': p['composite_score'],
-    'signal': p['signal'],
-    'rsi': p['rsi'],
-    'pe': p.get('pe_ratio'),
-    'earnings': p.get('earnings_health'),
-    'sector': p.get('sector'),
-    'sentiment': p.get('sentiment_raw'),
-    'theme': p.get('top_theme'),
-}} for p in decisions['top5']], indent=2)}
+    # Sentiment score (raw is [-1, +1] → normalise to [0, 1])
+    s_score = (sent.get("score", 0.0) + 1.0) / 2.0
 
-Be data-driven and concise.  No bullet points — flowing prose only."""
+    composite = round(0.4 * t_score + 0.3 * f_score + 0.3 * s_score, 4)
 
-        message = client.messages.create(
-            model=CLAUDE_MODEL,
-            max_tokens=400,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return message.content[0].text.strip()
+    # Exclusion flags (shown as warnings, don't block the report)
+    flags = []
+    if rsi > 70:
+        flags.append("Overbought (RSI > 70)")
+    if pe and pe > 80:
+        flags.append(f"Stretched valuation (P/E={pe:.1f})")
 
-    except Exception as exc:
-        return f"Claude narrative unavailable: {exc}"
+    # Recommendation
+    if flags:
+        recommendation = "HOLD"
+        confidence = "LOW"
+    elif composite >= 0.65:
+        recommendation = "BUY"
+        confidence = "HIGH" if composite >= 0.75 else "MEDIUM"
+    elif composite <= 0.35:
+        recommendation = "SELL"
+        confidence = "HIGH" if composite <= 0.25 else "MEDIUM"
+    else:
+        recommendation = "HOLD"
+        confidence = "MEDIUM" if 0.45 <= composite <= 0.55 else "LOW"
+
+    return {
+        "composite":      composite,
+        "t_score":        round(t_score, 4),
+        "f_score":        round(f_score, 4),
+        "s_score":        round(s_score, 4),
+        "recommendation": recommendation,
+        "confidence":     confidence,
+        "flags":          flags,
+    }
+
+
+# ─── Narrative ────────────────────────────────────────────────────────────────
+
+def _narrative(ticker: str, score: dict, tech: dict, fund: dict, sent: dict) -> str:
+    rec   = score["recommendation"]
+    conf  = score["confidence"]
+    comp  = score["composite"]
+    rsi   = tech.get("rsi", 50.0)
+    macd  = tech.get("macd_hist", 0.0)
+    sent_raw = sent.get("score", 0.0)
+    sector   = fund.get("sector", "its sector")
+    earnings = fund.get("earnings_health", "mixed").lower()
+    flags    = score.get("flags", [])
+
+    # Sentence 1 — recommendation summary
+    tone = {
+        "BUY":  f"{ticker} presents a {conf.lower()}-confidence BUY opportunity with a composite score of {comp:.2f}.",
+        "SELL": f"{ticker} shows a {conf.lower()}-confidence SELL signal with a composite score of {comp:.2f}.",
+        "HOLD": f"{ticker} returns a HOLD — the data does not yet support a clear directional trade (score: {comp:.2f}).",
+    }
+    s1 = tone[rec]
+
+    # Sentence 2 — technical colour
+    if rsi > 65:
+        rsi_note = f"RSI of {rsi:.1f} is elevated, suggesting momentum may be stretched"
+    elif rsi < 40:
+        rsi_note = f"RSI of {rsi:.1f} is depressed, hinting at potential oversold conditions"
+    else:
+        rsi_note = f"RSI of {rsi:.1f} sits in healthy territory"
+    macd_note = "a bullish MACD histogram" if macd > 0 else "a bearish MACD histogram"
+    s2 = f"Technically, {rsi_note}, supported by {macd_note} ({macd:+.4f})."
+
+    # Sentence 3 — fundamental / sector
+    s3 = (
+        f"On fundamentals, {ticker} operates in {sector} with {earnings} earnings momentum."
+    )
+
+    # Sentence 4 — sentiment
+    if sent_raw > 0.1:
+        sent_note = f"positive news sentiment ({sent_raw:+.2f})"
+    elif sent_raw < -0.1:
+        sent_note = f"negative news sentiment ({sent_raw:+.2f})"
+    else:
+        sent_note = f"neutral news flow ({sent_raw:+.2f})"
+    theme = sent.get("top_theme", "")
+    theme_str = f" — dominant theme: \"{theme}\"" if theme and theme not in ("mixed signals", "Insufficient coverage", "No recent headlines") else ""
+    s4 = f"News sentiment is {sent_note}{theme_str}."
+
+    # Sentence 5 — risk / flags
+    if flags:
+        s5 = f"Caution: {'; '.join(flags)} — approach with reduced position sizing."
+    elif rec == "BUY" and rsi > 60:
+        s5 = "Key risk: elevated RSI leaves the stock vulnerable to a pullback on any negative catalyst."
+    elif rec == "SELL":
+        s5 = "Key risk: monitor for a reversal if sentiment or fundamentals improve materially."
+    else:
+        s5 = "Watch for a decisive break above SMA50 or improvement in earnings signals to shift the view."
+
+    return f"{s1} {s2} {s3} {s4} {s5}"
 
 
 # ─── Main pipeline ────────────────────────────────────────────────────────────
 
 def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        print("\nUsage:  python orchestrator.py <TICKER>")
+        print("Example: python orchestrator.py AAPL")
+        sys.exit(1)
+
+    ticker = sys.argv[1].upper().strip()
+
     print("\n" + "=" * 62)
-    print(f"  StockHive  |  {datetime.now().strftime('%Y-%m-%d %H:%M ET')}")
+    print(f"  StockHive  |  {ticker}  |  {datetime.now().strftime('%Y-%m-%d %H:%M ET')}")
     print("=" * 62)
 
-    # Step 1 — Data fetching
-    _banner("Step 1/5  Fetching Nasdaq-100 price data …")
-    top10 = get_top10_gainers()
-    if not top10:
-        print("  ERROR: No price data returned.  Check network / yfinance.")
-        sys.exit(1)
-    tickers = [t["ticker"] for t in top10]
-    print(f"  Top-10 gainers: {', '.join(tickers)}")
-
-    # Step 2 — Parallel analysis
-    _banner("Step 2/5  Running parallel technical / fundamental / sentiment analysis …")
-    tech_results, fund_results, sent_results = [], [], []
-
+    # Step 1 — Parallel analysis
+    _banner(f"Step 1/3  Analysing {ticker} (technical / fundamental / sentiment) …")
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        tech_futs = {pool.submit(tech_analyze, t): t for t in tickers}
-        fund_futs = {pool.submit(fund_analyze, t): t for t in tickers}
-        sent_futs = {pool.submit(sent_analyze, t): t for t in tickers}
+        t_fut = pool.submit(tech_analyze, ticker)
+        f_fut = pool.submit(fund_analyze, ticker)
+        s_fut = pool.submit(sent_analyze, ticker)
+        tech = t_fut.result()
+        fund = f_fut.result()
+        sent = s_fut.result()
 
-        for fut in concurrent.futures.as_completed(tech_futs):
-            try:
-                tech_results.append(fut.result())
-            except Exception as e:
-                print(f"  WARN: technical error for {tech_futs[fut]}: {e}")
+    src = tech.get("source", "yfinance")
+    print(f"  Technical  : signal={tech['signal']}, RSI={tech['rsi']:.1f}, MACD={tech['macd_hist']:+.4f}  [{src}]")
+    print(f"  Fundamental: P/E={tech.get('pe_ratio') or fund.get('pe_ratio') or 'N/A'}, "
+          f"earnings={fund.get('earnings_health', 'N/A')}, sector={fund.get('sector', 'N/A')}")
+    print(f"  Sentiment  : score={sent.get('score', 0.0):+.2f}, headlines={sent.get('n_headlines', 0)}")
 
-        for fut in concurrent.futures.as_completed(fund_futs):
-            try:
-                fund_results.append(fut.result())
-            except Exception as e:
-                print(f"  WARN: fundamental error for {fund_futs[fut]}: {e}")
+    # Step 2 — Score + recommendation
+    _banner("Step 2/3  Scoring …")
+    score = _score(tech, fund, sent)
+    print(f"  Composite score : {score['composite']:.4f}")
+    print(f"  Recommendation  : {score['recommendation']}  ({score['confidence']} confidence)")
+    if score["flags"]:
+        for f in score["flags"]:
+            print(f"  ⚠  {f}")
 
-        for fut in concurrent.futures.as_completed(sent_futs):
-            try:
-                sent_results.append(fut.result())
-            except Exception as e:
-                print(f"  WARN: sentiment error for {sent_futs[fut]}: {e}")
-
-    print(f"  Completed: {len(tech_results)} technical, {len(fund_results)} fundamental, "
-          f"{len(sent_results)} sentiment")
-
-    # Step 3 — Decision engine
-    _banner("Step 3/5  Running decision engine …")
-    decisions = decide(tech_results, fund_results, sent_results)
-    print(f"  Market view : {decisions['market_view']}")
-    print(f"  Top 5 picks : {', '.join(p['ticker'] for p in decisions['top5'])}")
-
-    # Step 4 — Claude narrative
-    _banner("Step 4/5  Generating Claude AI narrative …")
-    narrative = _generate_narrative(decisions, tech_results, fund_results, sent_results)
-    print(f"  Narrative ready ({len(narrative)} chars)")
-
-    # Step 5 — Publish
-    _banner("Step 5/5  Publishing report …\n")
-    publish_report(decisions, top10, tech_results, fund_results, sent_results, narrative)
+    # Step 3 — Narrative + publish
+    _banner("Step 3/3  Generating narrative and publishing report …\n")
+    narrative = _narrative(ticker, score, tech, fund, sent)
+    publish_single_report(ticker, score, tech, fund, sent, narrative)
 
 
 if __name__ == "__main__":

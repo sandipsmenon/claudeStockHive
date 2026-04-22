@@ -98,38 +98,30 @@ pip install -r requirements.txt
 
 ```bash
 cp agent-system/config/.env.example agent-system/config/.env
-# Edit .env and add at minimum your ANTHROPIC_API_KEY
+# No API keys are required — the app runs fully standalone.
+# Optionally add NEWS_API_KEY and/or Telegram keys for extra features.
 ```
 
-Minimum `.env` for a working run:
+Full optional configuration (`agent-system/config/.env`):
 
 ```dotenv
-ANTHROPIC_API_KEY=sk-ant-...
-```
-
-Full optional configuration:
-
-```dotenv
-ANTHROPIC_API_KEY=sk-ant-...
-NEWS_API_KEY=...               # enables real sentiment analysis
-TELEGRAM_BOT_TOKEN=...         # enables Telegram delivery
-TELEGRAM_CHAT_ID=...
-CLAUDE_MODEL=claude-sonnet-4-6  # or claude-opus-4-7
+NEWS_API_KEY=...               # enables real news-sentiment analysis (newsapi.org)
+TELEGRAM_BOT_TOKEN=...         # enables Telegram report delivery
+TELEGRAM_CHAT_ID=...           # target chat ID (prefix - for groups)
 MAX_ANALYSIS_WORKERS=10
 ```
 
 ### 3. Run
 
 ```bash
-# Option A — run directly
-cd agent-system
-python3 orchestrator.py
+# Recommended — standalone launcher (auto-creates venv, installs deps)
+./stockhive.sh
 
-# Option B — run via shell script (logs to agent-system/logs/)
-bash agent-system/scripts/run_local.sh
+# Option: skip Telegram for this run
+./stockhive.sh --no-telegram
 
-# Option C — run without Telegram (useful for testing)
-bash agent-system/scripts/run_local.sh --no-telegram
+# Option: run directly (venv must already be active)
+cd agent-system && python3 orchestrator.py
 ```
 
 ### 4. Schedule (optional)
@@ -270,7 +262,6 @@ environment variable (default: `claude-sonnet-4-6`).
 
 | Symptom | Fix |
 |---------|-----|
-| `ANTHROPIC_API_KEY not set` | Add key to `agent-system/config/.env` |
 | `No price data returned` | Check internet connection; yfinance may be rate-limited — retry in a few minutes |
 | `pandas_ta` import error | Run `pip install pandas-ta` — some environments need a separate install |
 | Telegram send fails with 400 | Verify `TELEGRAM_CHAT_ID` starts with `-` for group chats |

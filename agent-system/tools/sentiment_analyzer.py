@@ -36,6 +36,7 @@ def analyze_ticker(ticker: str) -> Dict:
     api_key = os.environ.get("NEWS_API_KEY", "")
 
     headlines: List[str] = []
+    raw_articles: List[dict] = []
 
     if api_key:
         try:
@@ -43,6 +44,7 @@ def analyze_ticker(ticker: str) -> Dict:
 
             client = NewsApiClient(api_key=api_key)
             from_date = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+            print(f"\n  [NewsAPI] Querying: \"{ticker}\" stock | last 7 days | top 10 articles")
             response = client.get_everything(
                 q=f'"{ticker}" stock',
                 language="en",
@@ -50,12 +52,18 @@ def analyze_ticker(ticker: str) -> Dict:
                 page_size=10,
                 from_param=from_date,
             )
-            for article in response.get("articles", []):
+            raw_articles = response.get("articles", [])
+            for article in raw_articles:
                 title = article.get("title") or ""
                 desc = article.get("description") or ""
                 headlines.append(f"{title} {desc}")
-        except Exception:
-            pass  # fall through to neutral
+        except Exception as e:
+            print(f"\n  [NewsAPI] Error: {e}")
+
+    if not api_key:
+        print(f"\n  [NewsAPI] No NEWS_API_KEY set — sentiment defaulting to neutral (0.0)")
+    elif not headlines:
+        print(f"\n  [NewsAPI] No articles returned for {ticker}")
 
     if len(headlines) < 3:
         return {
@@ -67,6 +75,13 @@ def analyze_ticker(ticker: str) -> Dict:
 
     scores = [_score_headline(h) for h in headlines]
     avg_score = sum(scores) / len(scores)
+
+    # ── Print raw headlines + individual scores ───────────────────────────────
+    print(f"\n  [NewsAPI] Fetched {len(headlines)} headlines for {ticker}:")
+    for i, (article, score) in enumerate(zip(raw_articles, scores), 1):
+        published = (article.get("publishedAt") or "")[:10]
+        title = (article.get("title") or "").strip()
+        print(f"    {i:2}. [{published}] (score: {score:+.2f})  {title}")
 
     # Simple dominant theme extraction (most common positive/negative term)
     all_text = " ".join(headlines).lower()
